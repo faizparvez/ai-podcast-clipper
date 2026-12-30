@@ -85,6 +85,13 @@ def create_vertical_video(
 
     temp_video_path = os.path.join(pyavi_path, "video_only.mp4")
 
+    def fit_frame(frame):
+        # Rounding in cv2.resize can give 1919 or 1921 rows; the writer needs exactly 1080x1920
+        if frame.shape[0] != target_height or frame.shape[1] != target_width:
+            frame = cv2.resize(frame, (target_width, target_height))
+        return frame
+
+
     vout = None
     for fidx, fname in tqdm(
         enumerate(flist), total=len(flist), desc="Creating vertical video"
@@ -113,12 +120,15 @@ def create_vertical_video(
                     fps=framerate,
                 )
             except RuntimeError as e:
-                # No NVENC available: fall back to CPU encoding (the clip is re-encoded with ffmpeg afterwards anyway)
-                print(f"NVENC unavailable ({e.__class__.__name__}), using CPU video writer")
-                vout = ffmpegcv.VideoWriter(
-                    file=temp_video_path,
-                    codec=None,
-                    fps=framerate,
+                # No NVENC available: write with OpenCV on the CPU instead.
+                # (ffmpegcv's CPU writer left an unreadable file here: "moov atom not found".)
+                # The clip is re-encoded to H.264 with ffmpeg right after, so mp4v is fine.
+                print(f"NVENC unavailable ({e.__class__.__name__}), using OpenCV video writer")
+                vout = cv2.VideoWriter(
+                    temp_video_path,
+                    cv2.VideoWriter_fourcc(*"mp4v"),
+                    framerate,
+                    (target_width, target_height),
                 )
 
         if max_score_face:
@@ -151,7 +161,7 @@ def create_vertical_video(
             center_y = (target_height - resized_height) // 2
             blurred_background[center_y : center_y + resized_height, :] = resized_image
 
-            vout.write(blurred_background)
+            vout.write(fit_frame(blurred_background))
 
         elif mode == "crop":
             scale = target_height / img.shape[0]
@@ -169,10 +179,13 @@ def create_vertical_video(
 
             image_cropped = resized_image[0:target_height, top_x : top_x + target_width]
 
-            vout.write(image_cropped)
+            vout.write(fit_frame(image_cropped))
 
     if vout:
         vout.release()
+
+    if not os.path.exists(temp_video_path) or os.path.getsize(temp_video_path) == 0:
+        raise RuntimeError(f"Vertical video was not written: {temp_video_path}")
 
     ffmpeg_command = (
         f"ffmpeg -y -i {temp_video_path} -i {audio_path} "
