@@ -435,8 +435,25 @@ class AiPodcastClipper:
 
         return json.dumps(segments)
 
+    def _generate_with_retry(self, **kwargs):
+        # Gemini sometimes returns 503 (overloaded) or 429 (rate limited) for a short time.
+        # Retry a few times with growing waits instead of failing the whole job.
+        from google.genai import errors as genai_errors
+
+        waits = [5, 10, 20, 40]
+        for attempt in range(len(waits) + 1):
+            try:
+                return self.gemini_client.models.generate_content(**kwargs)
+            except (genai_errors.ServerError, genai_errors.ClientError) as e:
+                code = getattr(e, "code", None)
+                retryable = isinstance(e, genai_errors.ServerError) or code == 429
+                if not retryable or attempt == len(waits):
+                    raise
+                print(f"Gemini error {code}, retrying in {waits[attempt]}s (attempt {attempt + 1}/{len(waits)})")
+                time.sleep(waits[attempt])
+
     def identify_moments(self, transcript: dict):
-        response = self.gemini_client.models.generate_content(
+        response = self._generate_with_retry(
             model="gemini-2.5-flash",
             contents="""
     This is a podcast video transcript consisting of word, along with each words's start and end time. I am looking to create clips between a minimum of 30 and maximum of 60 seconds long. The clip should never exceed 60 seconds.
