@@ -105,12 +105,21 @@ def create_vertical_video(
             max_score_face = None
 
         if vout is None:
-            vout = ffmpegcv.VideoWriterNV(
-                file=temp_video_path,
-                codec=None,
-                fps=framerate,
-                # resize=(target_width, target_height),
-            )
+            try:
+                # GPU (NVENC) encoder: fast, but not every container exposes it
+                vout = ffmpegcv.VideoWriterNV(
+                    file=temp_video_path,
+                    codec=None,
+                    fps=framerate,
+                )
+            except RuntimeError as e:
+                # No NVENC available: fall back to CPU encoding (the clip is re-encoded with ffmpeg afterwards anyway)
+                print(f"NVENC unavailable ({e.__class__.__name__}), using CPU video writer")
+                vout = ffmpegcv.VideoWriter(
+                    file=temp_video_path,
+                    codec=None,
+                    fps=framerate,
+                )
 
         if max_score_face:
             mode = "crop"

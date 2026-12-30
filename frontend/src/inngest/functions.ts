@@ -1,3 +1,4 @@
+import { NonRetriableError } from "inngest";
 import { env } from "~/env";
 import { inngest } from "./client";
 import { db } from "~/server/db";
@@ -55,17 +56,6 @@ export const processVideo = inngest.createFunction(
           });
         });
 
-        // ADD THIS NEW STEP TO CHECK ENV VARS
-        const envCheck = await step.run("check-env-vars", async () => {
-          return {
-            PROCESS_VIDEO_ENDPOINT: env.PROCESS_VIDEO_ENDPOINT ?? "UNDEFINED",
-            PROCESS_VIDEO_ENDPOINT_AUTH_EXISTS:
-              !!env.PROCESS_VIDEO_ENDPOINT_AUTH,
-            PROCESS_VIDEO_ENDPOINT_AUTH_VALUE:
-              env.PROCESS_VIDEO_ENDPOINT_AUTH ?? "UNDEFINED",
-          };
-        });
-
         const result = await step.run("call-modal-endpoint", async () => {
           const debugInfo = {
             url: env.PROCESS_VIDEO_ENDPOINT,
@@ -94,6 +84,7 @@ export const processVideo = inngest.createFunction(
           } catch (error) {
             return {
               debug: debugInfo,
+              success: false,
               error: String(error),
               errorName: error instanceof Error ? error.name : "Unknown",
               errorMessage:
@@ -101,6 +92,16 @@ export const processVideo = inngest.createFunction(
             };
           }
         });
+
+        // If Modal failed, stop here. The catch block below marks the upload "failed".
+        // NonRetriableError: a retry would start a second, paid GPU run for the same error.
+        if (!result.success) {
+          const reason =
+            "status" in result
+              ? `Modal returned HTTP ${result.status}: ${result.body.slice(0, 300)}`
+              : `Could not reach Modal: ${result.errorMessage}`;
+          throw new NonRetriableError(reason);
+        }
 
         const { clipsFound } = await step.run(
           "create-clips-in-db",

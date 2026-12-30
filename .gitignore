@@ -39,3 +39,4 @@ node_modules/
 
 backend/*.md
 frontend/*.md
+*.pth
