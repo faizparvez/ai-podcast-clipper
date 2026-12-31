@@ -55,7 +55,6 @@ auth_scheme = HTTPBearer()
 def create_vertical_video(
     tracks, scores, pyframes_path, pyavi_path, audio_path, output_path, framerate=25
 ):
-    import ffmpegcv
 
     target_width = 1080
     target_height = 1920
@@ -83,16 +82,34 @@ def create_vertical_video(
                 }
             )
 
-    temp_video_path = os.path.join(pyavi_path, "video_only.mp4")
+    # Pipe raw frames straight into the container's ffmpeg and add the audio in the same pass.
+    # (ffmpegcv needs NVENC, which this GPU container lacks; its CPU writer and OpenCV's writer
+    # both failed here, one with a broken file, the other with a segfault.)
+    ffmpeg_log_path = os.path.join(pyavi_path, "ffmpeg_vertical.log")
+    ffmpeg_log = open(ffmpeg_log_path, "w")
+    encoder = subprocess.Popen(
+        [
+            "ffmpeg", "-y",
+            "-f", "rawvideo", "-pix_fmt", "bgr24",
+            "-s", f"{target_width}x{target_height}", "-r", str(framerate),
+            "-i", "-",
+            "-i", audio_path,
+            "-map", "0:v", "-map", "1:a",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k",
+            "-shortest",
+            output_path,
+        ],
+        stdin=subprocess.PIPE,
+        stderr=ffmpeg_log,
+    )
 
-    def fit_frame(frame):
-        # Rounding in cv2.resize can give 1919 or 1921 rows; the writer needs exactly 1080x1920
+    def write_frame(frame):
+        # Every frame must be exactly 1080x1920 (resize rounding can give 1919 rows)
         if frame.shape[0] != target_height or frame.shape[1] != target_width:
             frame = cv2.resize(frame, (target_width, target_height))
-        return frame
+        encoder.stdin.write(np.ascontiguousarray(frame, dtype=np.uint8).tobytes())
 
-
-    vout = None
     for fidx, fname in tqdm(
         enumerate(flist), total=len(flist), desc="Creating vertical video"
     ):
@@ -110,26 +127,6 @@ def create_vertical_video(
 
         if max_score_face and max_score_face["score"] < 0:
             max_score_face = None
-
-        if vout is None:
-            try:
-                # GPU (NVENC) encoder: fast, but not every container exposes it
-                vout = ffmpegcv.VideoWriterNV(
-                    file=temp_video_path,
-                    codec=None,
-                    fps=framerate,
-                )
-            except RuntimeError as e:
-                # No NVENC available: write with OpenCV on the CPU instead.
-                # (ffmpegcv's CPU writer left an unreadable file here: "moov atom not found".)
-                # The clip is re-encoded to H.264 with ffmpeg right after, so mp4v is fine.
-                print(f"NVENC unavailable ({e.__class__.__name__}), using OpenCV video writer")
-                vout = cv2.VideoWriter(
-                    temp_video_path,
-                    cv2.VideoWriter_fourcc(*"mp4v"),
-                    framerate,
-                    (target_width, target_height),
-                )
 
         if max_score_face:
             mode = "crop"
@@ -161,7 +158,7 @@ def create_vertical_video(
             center_y = (target_height - resized_height) // 2
             blurred_background[center_y : center_y + resized_height, :] = resized_image
 
-            vout.write(fit_frame(blurred_background))
+            write_frame(blurred_background)
 
         elif mode == "crop":
             scale = target_height / img.shape[0]
@@ -179,21 +176,15 @@ def create_vertical_video(
 
             image_cropped = resized_image[0:target_height, top_x : top_x + target_width]
 
-            vout.write(fit_frame(image_cropped))
+            write_frame(image_cropped)
 
-    if vout:
-        vout.release()
-
-    if not os.path.exists(temp_video_path) or os.path.getsize(temp_video_path) == 0:
-        raise RuntimeError(f"Vertical video was not written: {temp_video_path}")
-
-    ffmpeg_command = (
-        f"ffmpeg -y -i {temp_video_path} -i {audio_path} "
-        f"-c:v h264 -preset fast -crf 23 -c:a aac -b:a 128k "
-        f"{output_path}"
-    )
-    subprocess.run(ffmpeg_command, shell=True, check=True, text=True)
-
+    encoder.stdin.close()
+    return_code = encoder.wait()
+    ffmpeg_log.close()
+    if return_code != 0 or not os.path.exists(output_path):
+        with open(ffmpeg_log_path) as f:
+            print(f.read()[-3000:])
+        raise RuntimeError(f"ffmpeg failed to build the vertical video (exit code {return_code})")
 
 def create_subtitles_with_ffmpeg(
     transcript_segments: list,
