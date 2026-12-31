@@ -56,17 +56,21 @@ export const processVideo = inngest.createFunction(
           });
         });
 
-        const result = await step.run("call-modal-endpoint", async () => {
-          const debugInfo = {
-            url: env.PROCESS_VIDEO_ENDPOINT,
-            hasAuth: !!env.PROCESS_VIDEO_ENDPOINT_AUTH,
-            s3Key: s3Key,
-          };
-
+        // 1. Ask Modal to start the job. Modal replies at once and works in the background,
+        //    so no request has to stay open for the minutes the GPU work takes.
+        const startResult = await step.run("call-modal-endpoint", async () => {
           try {
             const response = await fetch(env.PROCESS_VIDEO_ENDPOINT, {
               method: "POST",
-              body: JSON.stringify({ s3_key: s3Key }),
+              body: JSON.stringify({
+                s3_key: s3Key,
+                bucket: env.S3_BUCKET_NAME,
+                uploaded_file_id: uploadedFileId,
+                callback_url: new URL(
+                  "/api/inngest-webhook",
+                  env.BASE_URL,
+                ).toString(),
+              }),
               headers: {
                 "Content-Type": "application/json",
                 Authorization: `Bearer ${env.PROCESS_VIDEO_ENDPOINT_AUTH}`,
@@ -76,33 +80,63 @@ export const processVideo = inngest.createFunction(
             const text = await response.text();
 
             return {
-              debug: debugInfo,
               status: response.status,
               body: text,
               success: response.ok,
             };
           } catch (error) {
             return {
-              debug: debugInfo,
               success: false,
-              error: String(error),
-              errorName: error instanceof Error ? error.name : "Unknown",
               errorMessage:
                 error instanceof Error ? error.message : String(error),
             };
           }
         });
 
-        // If Modal failed, stop here. The catch block below marks the upload "failed".
+        // If Modal could not start the job, stop here. The catch block below marks the upload "failed".
         // NonRetriableError: a retry would start a second, paid GPU run for the same error.
-        if (!result.success) {
+        if (!startResult.success) {
           const reason =
-            "status" in result
-              ? `Modal returned HTTP ${result.status}: ${result.body.slice(0, 300)}`
-              : `Could not reach Modal: ${result.errorMessage}`;
+            "status" in startResult
+              ? `Modal returned HTTP ${startResult.status}: ${startResult.body.slice(0, 300)}`
+              : `Could not reach Modal: ${startResult.errorMessage}`;
           throw new NonRetriableError(reason);
         }
 
+        // 2. Wait for Modal to report back through /api/inngest-webhook.
+        //    Modal stops any job after 15 minutes, so 20 minutes is a safe upper bound.
+        const completion = await step.waitForEvent("wait-for-modal", {
+          event: "video/processing.completed",
+          timeout: "20m",
+          match: "data.uploadedFileId",
+        });
+
+        const outcome = completion?.data as
+          | { status?: string; error?: string }
+          | undefined;
+
+        if (outcome?.status === "failed") {
+          throw new NonRetriableError(
+            `Modal job failed: ${outcome.error ?? "unknown error"}`,
+          );
+        }
+
+        if (outcome?.status === "no_clips") {
+          await step.run("set-status-no-clips", async () => {
+            await db.uploadedFile.update({
+              where: {
+                id: uploadedFileId,
+              },
+              data: {
+                status: "no clips",
+              },
+            });
+          });
+          return;
+        }
+
+        // 3. Success, or no reply within 20 minutes (e.g. local dev, where Modal can't reach
+        //    localhost). Either way, S3 is the source of truth for which clips exist.
         const { clipsFound } = await step.run(
           "create-clips-in-db",
           async () => {
@@ -128,6 +162,14 @@ export const processVideo = inngest.createFunction(
             return { clipsFound: clipKeys.length };
           },
         );
+
+        if (clipsFound === 0) {
+          throw new NonRetriableError(
+            outcome
+              ? "Modal reported success, but no clips were found in S3"
+              : "No reply from Modal within 20 minutes, and no clips were found in S3",
+          );
+        }
 
         await step.run("deduct-credits", async () => {
           await db.user.update({

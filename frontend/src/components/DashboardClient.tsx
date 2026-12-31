@@ -567,6 +567,14 @@ export function DashboardClient({
                                       Failed
                                     </Badge>
                                   )}
+                                  {item.status === "no clips" && (
+                                    <Badge
+                                      variant="outline"
+                                      className="rounded-md border-gray-200 bg-gray-50 px-3 py-1 text-[14px] font-semibold text-gray-700"
+                                    >
+                                      No Clips Found
+                                    </Badge>
+                                  )}
                                 </TableCell>
                                 <TableCell className="py-5 text-[16px]">
                                   {item.clipsCount > 0 ? (

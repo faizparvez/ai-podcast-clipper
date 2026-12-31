@@ -5,36 +5,42 @@ import { env } from "~/env";
 
 export async function POST(req: Request) {
   try {
-    console.log("🔔 Webhook received!");
-
-    const body = await req.json();
-    console.log("📦 Webhook payload:", body);
-
-    const { uploaded_file_id, status } = body;
-
-    // Verify the request is from Modal (security check)
+    // Verify the request is from Modal (same token the site uses to call Modal)
     const authHeader = req.headers.get("authorization");
     if (authHeader !== `Bearer ${env.PROCESS_VIDEO_ENDPOINT_AUTH}`) {
-      console.error("❌ Unauthorized webhook attempt");
+      console.error("Unauthorized webhook attempt");
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    console.log(`✅ Sending event to Inngest for file: ${uploaded_file_id}`);
+    const body = (await req.json()) as {
+      uploaded_file_id?: string;
+      status?: string;
+      error?: string;
+      clips_created?: number;
+    };
+    console.log("Webhook payload:", body);
 
-    // Send event to Inngest to wake up the waiting function
+    if (!body.uploaded_file_id) {
+      return NextResponse.json(
+        { error: "uploaded_file_id is required" },
+        { status: 400 },
+      );
+    }
+
+    // Wake up the Inngest job that is waiting for this upload
     await inngest.send({
       name: "video/processing.completed",
       data: {
-        uploadedFileId: uploaded_file_id,
-        status: status,
+        uploadedFileId: body.uploaded_file_id,
+        status: body.status,
+        error: body.error,
+        clipsCreated: body.clips_created,
       },
     });
 
-    console.log(`✅ Event sent to Inngest successfully`);
-
     return NextResponse.json({ success: true, received: true });
   } catch (error) {
-    console.error("❌ Webhook error:", error);
+    console.error("Webhook error:", error);
     return NextResponse.json(
       { error: "Internal server error", details: String(error) },
       { status: 500 },

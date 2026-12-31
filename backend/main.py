@@ -5,6 +5,8 @@ import pickle
 import shutil
 import subprocess
 import time
+import traceback
+import urllib.request
 import uuid
 import boto3
 import cv2
@@ -17,14 +19,55 @@ import numpy as np
 from pydantic import BaseModel
 import os
 from google import genai
+from google.genai import types as genai_types
 
 import pysubs2
 from tqdm import tqdm
 import whisperx
 
 
+# Used only if neither the request nor the Modal secret names a bucket
+DEFAULT_S3_BUCKET = "ai-podcast-clipper-faiz"
+
+
 class ProcessVideoRequest(BaseModel):
     s3_key: str
+    # Sent by the frontend (env S3_BUCKET_NAME), so both sides always use the same bucket
+    bucket: str | None = None
+    # When both are set, the job runs in the background and reports back to callback_url
+    uploaded_file_id: str | None = None
+    callback_url: str | None = None
+
+
+def parse_clip_moments(raw: str) -> list:
+    """Turn Gemini's reply into a list of {start, end}. Raises ValueError on bad JSON."""
+    cleaned = (raw or "").strip()
+    if cleaned.startswith("```json"):
+        cleaned = cleaned[len("```json") :].strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned[len("```") :].strip()
+    if cleaned.endswith("```"):
+        cleaned = cleaned[: -len("```")].strip()
+
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Gemini did not return valid JSON: {cleaned[:200]!r}") from e
+
+    if not isinstance(data, list):
+        raise ValueError(f"Gemini returned {type(data).__name__}, expected a list")
+
+    moments = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        try:
+            start, end = float(item["start"]), float(item["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if end > start:
+            moments.append({"start": start, "end": end})
+    return moments
 
 
 image = (
@@ -291,6 +334,7 @@ def process_clip(
     end_time: float,
     clip_index: int,
     transcript_segments: list,
+    bucket: str,
 ):
     clip_name = f"clip_{clip_index}"
     s3_key_dir = os.path.dirname(s3_key)
@@ -331,7 +375,9 @@ def process_clip(
     )
 
     columbia_start_time = time.time()
-    subprocess.run(columbia_command, cwd="/asd", shell=True)
+    # check=True: if speaker detection crashes, stop here with its real exit code
+    # (its own error output is already printed to the logs above)
+    subprocess.run(columbia_command, cwd="/asd", shell=True, check=True)
     columbia_end_time = time.time()
     print(
         f"Columbia script completed in {columbia_end_time - columbia_start_time:.2f} seconds"
@@ -367,9 +413,7 @@ def process_clip(
     )
 
     s3_client = boto3.client("s3")
-    s3_client.upload_file(
-        subtitle_output_path, "ai-podcast-clipper-faiz", output_s3_key
-    )
+    s3_client.upload_file(subtitle_output_path, bucket, output_s3_key)
 
 
 @app.cls(
@@ -481,9 +525,13 @@ class AiPodcastClipper:
 
     The transcript is as follows:\n\n"""
             + str(transcript),
+            # Ask for raw JSON so the reply can be parsed reliably
+            config=genai_types.GenerateContentConfig(
+                response_mime_type="application/json"
+            ),
         )
-        print(f"Identified moments response: ${response.text}")
-        return response.text
+        print(f"Identified moments response: {response.text}")
+        return response.text or ""
 
     @modal.fastapi_endpoint(method="POST")
     def process_video(
@@ -491,8 +539,6 @@ class AiPodcastClipper:
         request: ProcessVideoRequest,
         token: HTTPAuthorizationCredentials = Depends(auth_scheme),
     ):
-        s3_key = request.s3_key
-
         if token.credentials != os.environ["AUTH_TOKEN"]:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -500,48 +546,65 @@ class AiPodcastClipper:
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
+        bucket = (
+            request.bucket or os.environ.get("S3_BUCKET_NAME") or DEFAULT_S3_BUCKET
+        )
+
+        if request.callback_url and request.uploaded_file_id:
+            # Start the job in the background and reply right away.
+            # The job calls callback_url (the website's /api/inngest-webhook) when it ends.
+            AiPodcastClipper().run_pipeline_and_report.spawn(
+                request.s3_key, bucket, request.uploaded_file_id, request.callback_url
+            )
+            return {"status": "started"}
+
+        # No callback given (e.g. `modal run main.py`): run and wait, as before
+        return self.run_pipeline(request.s3_key, bucket)
+
+    @modal.method()
+    def run_pipeline_and_report(
+        self, s3_key: str, bucket: str, uploaded_file_id: str, callback_url: str
+    ):
+        try:
+            result = self.run_pipeline(s3_key, bucket)
+        except Exception as e:
+            traceback.print_exc()
+            result = {"status": "failed", "error": f"{type(e).__name__}: {e}"[:500]}
+
+        payload = {"uploaded_file_id": uploaded_file_id, **result}
+        send_callback(callback_url, payload)
+
+    def run_pipeline(self, s3_key: str, bucket: str) -> dict:
         run_id = str(uuid.uuid4())
         base_dir = pathlib.Path("/tmp") / run_id
         base_dir.mkdir(parents=True, exist_ok=True)
 
-        # Download video file
-        video_path = base_dir / "input.mp4"
-        s3_client = boto3.client("s3")
-        s3_client.download_file("ai-podcast-clipper-faiz", s3_key, str(video_path))
+        try:
+            # Download video file
+            video_path = base_dir / "input.mp4"
+            s3_client = boto3.client("s3")
+            s3_client.download_file(bucket, s3_key, str(video_path))
 
-        # 1. Transcription
-        transcript_segments_json = self.transcribe_video(base_dir, video_path)
-        transcript_segments = json.loads(transcript_segments_json)
+            # 1. Transcription
+            transcript_segments_json = self.transcribe_video(base_dir, video_path)
+            transcript_segments = json.loads(transcript_segments_json)
 
-        # 2. Identify moments for clips
-        print("Identifying clip moments")
-        identified_moments_raw = self.identify_moments(transcript_segments)
+            # 2. Identify moments for clips
+            print("Identifying clip moments")
+            identified_moments_raw = self.identify_moments(transcript_segments)
+            clip_moments = parse_clip_moments(identified_moments_raw)
+            print(clip_moments)
 
-        cleaned_json_string = identified_moments_raw.strip()
-        if cleaned_json_string.startswith("```json"):
-            cleaned_json_string = cleaned_json_string[len("```json") :].strip()
-        if cleaned_json_string.endswith("```"):
-            cleaned_json_string = cleaned_json_string[: -len("```")].strip()
+            if not clip_moments:
+                print("No clip-worthy moments found")
+                return {"status": "no_clips", "clips_created": 0}
 
-        clip_moments = json.loads(cleaned_json_string)
-        if not clip_moments or not isinstance(clip_moments, list):
-            print("Error: Identified moments is not a list")
-            clip_moments = []
-
-        print(clip_moments)
-
-        # 3. Process clips
-        for index, moment in enumerate(
-            clip_moments[:1]
-        ):  # the no here tells the no of clips we generate from the podcast
-            if "start" in moment and "end" in moment:
+            # 3. Process clips
+            # the number here is how many clips we generate from the podcast
+            selected_moments = clip_moments[:1]
+            for index, moment in enumerate(selected_moments):
                 print(
-                    "Processing clip"
-                    + str(index)
-                    + " from "
-                    + str(moment["start"])
-                    + " to "
-                    + str(moment["end"])
+                    f"Processing clip{index} from {moment['start']} to {moment['end']}"
                 )
                 process_clip(
                     base_dir,
@@ -551,11 +614,37 @@ class AiPodcastClipper:
                     moment["end"],
                     index,
                     transcript_segments,
+                    bucket,
                 )
 
-        if base_dir.exists():
-            print(f"Cleaning up temp dir after {base_dir}")
-            shutil.rmtree(base_dir, ignore_errors=True)
+            return {"status": "success", "clips_created": len(selected_moments)}
+        finally:
+            if base_dir.exists():
+                print(f"Cleaning up temp dir {base_dir}")
+                shutil.rmtree(base_dir, ignore_errors=True)
+
+
+def send_callback(url: str, payload: dict):
+    """Tell the website the job ended. Retries, because a lost callback leaves the upload waiting."""
+    data = json.dumps(payload).encode()
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(
+                url,
+                data=data,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {os.environ['AUTH_TOKEN']}",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                print(f"Callback sent ({resp.status}): {payload}")
+                return
+        except Exception as e:
+            print(f"Callback attempt {attempt + 1} failed: {e}")
+            time.sleep(5 * (attempt + 1))
+    print("Could not reach the callback URL; the website will time out and check S3 instead")
 
 
 @app.local_entrypoint()
